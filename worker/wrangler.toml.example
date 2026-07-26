@@ -17,6 +17,11 @@ routes = [
 ]
 
 [vars]
+# 上游模型。DeepSeek 2026-07-24 下线了 deepseek-chat/deepseek-reasoner 别名，
+# 现行：deepseek-v4-flash（短答 + 工具调用够用）/ deepseek-v4-pro（更强，贵 3 倍）。
+# 留空 = 代码里的默认值 deepseek-v4-flash。模型再被改名时只动这里，不用碰引擎。
+DEEPSEEK_MODEL = "deepseek-v4-flash"
+
 # 改成你的正式域名（逗号分隔）。"*" 仅建议调试期用。
 ALLOWED_ORIGINS = "http://localhost:8080,http://127.0.0.1:8080,https://example.com,https://www.example.com,https://ask.example.com"
 
@@ -61,4 +66,9 @@ database_id = ""   # ← wrangler d1 create 后粘贴
 
 # 每日 Lark 日报：01:00 UTC = 北京 09:00
 [triggers]
-crons = ["0 1 * * *"]
+# 表达式必须与 ai-proxy.js 里的 CRON_CANARY / CRON_DIGEST 逐字一致（scheduled() 按字符串分流）
+#   0 * * * *  每小时：上游探活（真打一发 DeepSeek，挂了立刻炸飞书；活着完全静默）
+#              为什么要它：前端拿不到 answer 会静默回退脚本应答，页面看着一切正常——
+#              没有探活的话，上游下线模型/key 失效可以挂好几天没人发现。
+#   0 1 * * *  01:00 UTC = 北京 09:00：每日日报
+crons = ["0 * * * *", "0 1 * * *"]

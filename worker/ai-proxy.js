@@ -26,6 +26,20 @@ const MAX_HISTORY = 8;      // 携带的多轮消息数
 const MAX_MSG = 1000;       // 历史单条字符数
 const MAX_TOKENS = 500;     // DeepSeek 回答上限
 
+// —— 上游模型 ——
+// DeepSeek 于 2026-07-24 15:59 UTC 下线了 deepseek-chat / deepseek-reasoner 别名，现行只认
+// deepseek-v4-flash / deepseek-v4-pro（旧的 deepseek-chat == v4-flash 的非思考模式）。
+// 走 env var 是为了下次改名只动 wrangler.toml，不用改引擎代码。
+const DEFAULT_MODEL = "deepseek-v4-flash";
+function modelOf(env) { return env.DEEPSEEK_MODEL || DEFAULT_MODEL; }
+// v4 两个模型默认开思考。必须显式关掉：流解析只认 delta.content，开着思考访客会先干等一大段
+// 空白，还多烧一份 reasoning token —— 这张名片要的是短答 + 工具调用，不是慢思考。
+const THINKING_OFF = { type: "disabled" };
+
+// cron 表达式：必须与 wrangler.toml 的 [triggers].crons 逐字一致（scheduled() 按字符串分流）
+const CRON_CANARY = "0 * * * *";  // 每小时：上游探活
+const CRON_DIGEST = "0 1 * * *";  // 01:00 UTC = 北京 09:00：每日日报
+
 // —— 每 IP 限速（isolate 内存级，best-effort；真正的钱包保险丝是下面的全局 token 预算）——
 const RATE_LIMIT = 10;      // 次
 const RATE_WINDOW = 60_000; // 每分钟
@@ -113,6 +127,33 @@ function sendFailNotifyAllowed(now) {
   if (sendFailNotify.count >= MAX_SENDFAIL_NOTIFY_PER_DAY) return false;
   sendFailNotify.count++;
   return true;
+}
+
+// 故障告警：这个站的失败几乎都是「静默」的——AI 挂了前端回退脚本应答、简历 PDF 缺失只是一个
+// 404，页面全都看着一切正常。不主动炸主人就没人知道（deepseek-chat 下线那次死了两天，
+// resume.pdf 缺失更是由收件人替我们发现的）。每日 ≤5 条防刷屏，各类故障共用这个帽子。
+const MAX_OPS_ALERT_PER_DAY = 5;
+const opsAlert = { day: 0, count: 0 };
+function opsAlertAllowed(now) {
+  const day = beijingDayStart(now);
+  if (day !== opsAlert.day) { opsAlert.day = day; opsAlert.count = 0; }
+  if (opsAlert.count >= MAX_OPS_ALERT_PER_DAY) return false;
+  opsAlert.count++;
+  return true;
+}
+async function alertOps(env, event, title, body) {
+  if (!opsAlertAllowed(Date.now())) return;
+  await notify(env, event, title, body).catch(() => {});
+}
+async function alertUpstream(env, status, detail) {
+  await alertOps(
+    env,
+    "upstream.fail",
+    `🚨 ${SITE_HOST} AI 上游 ${status}`,
+    `DeepSeek 返回 ${status}，访客此刻拿到的是本地脚本兜底（页面不报错，所以只有这条消息会告诉你）。\n` +
+      `上游原话：${String(detail || "").slice(0, 300)}\n` +
+      `先查三样：模型名是否又被下线（DEEPSEEK_MODEL var）· 账户余额 · API key。`
+  );
 }
 
 // —— 注入 pre-gate：命中已知注入范式 → 固定回绝，不打模型（省 token + 零延迟）——
@@ -627,6 +668,13 @@ async function handleAdmin(env, url) {
     return json({ ok: true, note: "probe sent — check Feishu; errors go to wrangler tail" }, 200, {});
   }
 
+  // 上游探活手动触发：GET /admin/canary?t=TOKEN → 立刻跑一次 cron 里那个探活，直接看结果。
+  // 上游挂了它会顺带真发一条飞书告警（即：这一个请求同时验了探活和告警两条链路）。
+  if (url.pathname === "/admin/canary") {
+    const r = await canary(env);
+    return json({ model: modelOf(env), ...(r || { ok: false, status: 0, detail: "no api key" }) }, 200, {});
+  }
+
   if (!env.DB) return page("admin", "<h1>admin</h1><p class='dim'>D1 未绑定：先 wrangler d1 create 并在 wrangler.toml 填 database_id。</p>");
   const T = encodeURIComponent(t);
 
@@ -683,10 +731,11 @@ async function callDeepSeek(env, msgs, withTools) {
       authorization: `Bearer ${env.DEEPSEEK_API_KEY}`,
     },
     body: JSON.stringify({
-      model: "deepseek-chat",
+      model: modelOf(env),
       messages: msgs,
       max_tokens: MAX_TOKENS,
       temperature: 0.45, // 人设一致性优先于发散
+      thinking: THINKING_OFF,
       ...(withTools ? { tools: TOOLS } : {}),
     }),
     signal: AbortSignal.timeout(20_000),
@@ -694,11 +743,48 @@ async function callDeepSeek(env, msgs, withTools) {
   if (!r.ok) {
     const detail = await r.text().catch(() => "");
     console.error("deepseek error", r.status, detail.slice(0, 200));
+    await alertUpstream(env, r.status, detail);
     const err = new Error(`upstream ${r.status}`);
     err.status = r.status;
     throw err;
   }
   return r.json();
+}
+
+// ==================== 生产探活（canary cron）====================
+// 定时真打一发上游 —— 别等访客替你发现 AI 已经死了。
+// 为什么必须是真请求：mock 掉的上游永远返回 200，抓不到「模型别名被下线 / key 失效 / 余额烧完 /
+// 账号被限」这一整类事故（deepseek-chat 下线那次就是这么静默挂了两天：前端会回退脚本应答，页面毫无异样）。
+// 刻意不带 system prompt（省 token），但带上 tools —— 工具 schema 被拒也是同一类静默事故。
+// 也刻意不落 D1、不计 addBudgetSpent：探活不该污染会话统计，更不该烧掉防滥用的钱包保险丝。
+async function canary(env) {
+  if (!env.DEEPSEEK_API_KEY) return;
+  let status = 0, detail = "";
+  try {
+    const r = await fetch("https://api.deepseek.com/chat/completions", {
+      method: "POST",
+      headers: { "content-type": "application/json", authorization: `Bearer ${env.DEEPSEEK_API_KEY}` },
+      body: JSON.stringify({
+        model: modelOf(env),
+        messages: [{ role: "user", content: "ping" }],
+        max_tokens: 4,
+        thinking: THINKING_OFF,
+        tools: TOOLS,
+      }),
+      signal: AbortSignal.timeout(20_000),
+    });
+    status = r.status;
+    detail = r.ok ? "" : await r.text().catch(() => "");
+    if (r.ok) await r.json().catch(() => null); // 读完 body，别把连接吊着
+  } catch (e) {
+    detail = e?.message || String(e);
+  }
+  if (status >= 200 && status < 300) return { ok: true, status }; // 活着就静默通过，别每小时刷一条飞书
+  console.error("canary fail", status, detail.slice(0, 200));
+  // 注意：每日 ≤5 条的帽子是 isolate 内存级的，cron 常换 isolate ⇒ 真出事时一天可能收到多条。
+  // 这是有意的取舍：宁可吵，也不要再出现「挂了两天没人知道」。
+  await alertUpstream(env, status || "timeout", detail);
+  return { ok: false, status, detail: detail.slice(0, 300) };
 }
 
 // 系统提示词 + 会话深度提示：访客深聊多轮而尚未留联系方式时，提示 agent 自然收口捕获（只一次，别打断）。
@@ -856,6 +942,21 @@ export default {
       if (!env.DB || !/^[a-f0-9]{32}$/.test(k)) return new Response("not found", { status: 404 });
       const row = await env.DB.prepare(`SELECT * FROM resume_sends WHERE token=?1`).bind(k).first();
       if (!row || Date.now() - row.ts > 7 * 86400e3) return new Response("link expired", { status: 404 });
+      // 先取文件再记「已打开」：资产缺失时（assets/resume.pdf 曾经就整个没上传）这里会是 404，
+      // 那不是线索热度，是事故——记成已打开 + 发 🔥 通知只会掩盖故障，还把热度数据搞脏。
+      const pdf = await env.ASSETS.fetch(new Request(new URL(url.pathname, url.origin)));
+      if (!pdf.ok) {
+        console.error("resume asset missing", url.pathname, pdf.status);
+        await alertOps(
+          env,
+          "asset.missing",
+          `🚑 ${SITE_HOST} 简历文件缺失 · ${pdf.status}`,
+          `${url.pathname} 不在 assets 里，但签名链接已经发出去了——收件人点开只会拿到 ${pdf.status}。\n` +
+            `收件: ${row.email}\n` +
+            `修：从 pdf-src/ 用 Chrome headless 重出 PDF 放进 worker/assets/，再 ./worker/deploy.sh。`
+        );
+        return pdf;
+      }
       if (!row.opened_ts) {
         const which = url.pathname === "/resume-en.pdf" ? "EN" : "中文";
         ctx.waitUntil((async () => {
@@ -864,7 +965,7 @@ export default {
             `收件: ${row.email}（${which}版）\n回放: ${await adminSessionUrl(env, row.session_id)}`);
         })().catch(() => {}));
       }
-      return env.ASSETS.fetch(new Request(new URL(url.pathname, url.origin)));
+      return pdf;
     }
 
     // 其余 GET → 前端静态文件
@@ -951,10 +1052,11 @@ export default {
               method: "POST",
               headers: { "content-type": "application/json", authorization: `Bearer ${env.DEEPSEEK_API_KEY}` },
               body: JSON.stringify({
-                model: "deepseek-chat",
+                model: modelOf(env),
                 messages: msgs,
                 max_tokens: MAX_TOKENS,
                 temperature: 0.45,
+                thinking: THINKING_OFF,
                 stream: true,
                 stream_options: { include_usage: true },
                 ...(round < 2 ? { tools: TOOLS } : {}),
@@ -962,7 +1064,10 @@ export default {
               signal: AbortSignal.timeout(30_000),
             });
             if (!r.ok) {
-              console.error("deepseek stream error", r.status);
+              // 必须把上游 body 也打出来：只记 status 的话，"模型名被下线" 这类原因在 tail 里根本看不见
+              const detail = await r.text().catch(() => "");
+              console.error("deepseek stream error", r.status, detail.slice(0, 200));
+              await alertUpstream(env, r.status, detail);
               send({ error: `upstream ${r.status}` });
               full = full || `⚠ upstream ${r.status}`;
               break;
@@ -1020,8 +1125,14 @@ export default {
     }
   },
 
-  // 每日 Lark 日报（wrangler.toml 里的 cron 触发）
+  // 两条 cron 共用这一个入口，按表达式分流（wrangler.toml 的 [triggers].crons 与这里的常量必须对齐）：
+  //   CRON_CANARY 每小时 → 上游探活；CRON_DIGEST 01:00 UTC → 每日飞书日报
+  // 认不出的表达式一律走日报，保持旧行为。
   async scheduled(event, env, ctx) {
+    if (event.cron === CRON_CANARY) {
+      ctx.waitUntil(canary(env).catch((e) => console.error("canary error", e?.message || e)));
+      return;
+    }
     ctx.waitUntil(
       (async () => {
         // 通知渠道与 notify() 保持一致：feishu 自建应用 或 LARK_WEBHOOK，任一配好即发（原来只认 LARK_WEBHOOK，feishu 用户日报从不触发）
