@@ -11,7 +11,7 @@
  *   wrangler secret put ADMIN_TOKEN        # 必填（/admin 的钥匙，随便一串长随机字符）
  *   wrangler secret put LARK_WEBHOOK       # 可选（Lark 自定义机器人 webhook，不填则不通知）
  *
- * 隐私红线：IP 只存截断哈希；微信号不进 prompt（走服务端工具门控发放）。
+ * 隐私红线：IP 只存截断哈希；微信号不进 prompt/git（走服务端 offer_wechat 工具发放，问了就给）。
  *
  * 请求:  POST /api {q, lang, sid?, history?}
  * 响应:  200 {answer} | 4xx/5xx {error} —— 前端收到非 answer 自动回退本地脚本
@@ -184,7 +184,7 @@ const CONTACT_RE = /([\w.+-]+@[\w-]+(?:\.[\w-]+)+)|(?:^|\D)(1[3-9]\d{9})(?:\D|$)
 const INTENT_RE = /(合作|接活|外包|报价|预算|付费|酬劳|兼职|想找(你|他)|找人做|hire|freelanc|paid|budget|quote|collab|project for)/i;
 
 // leave_contact 用的联系方式校验（比自由文本 CONTACT_RE 宽松：允许裸微信/QQ 号）。
-// 只有校验通过的才写进 leads.contact 列——offer_wechat 的门控读这一列。
+// 只有校验通过的才写进 leads.contact 列（线索质量）；微信号发放已不读这一列（2026-12-15 拆门槛）。
 function looksLikeContact(s) {
   return /^[\w.+-]+@[\w-]+(\.[\w-]+)+$/.test(s)   // email
     || /^1[3-9]\d{9}$/.test(s)                    // 手机
@@ -392,7 +392,7 @@ const TOOLS = [
     type: "function",
     function: {
       name: "offer_wechat",
-      description: `访客想要主人 ${SITE.owner.name} 的微信号时调用。服务端校验：访客必须已留过自己的联系方式，否则拒绝`,
+      description: `访客想要主人 ${SITE.owner.name} 的微信号时调用，问了就给（每会话最多发放 2 次）`,
       parameters: { type: "object", properties: {} },
     },
   },
@@ -473,8 +473,8 @@ async function execTool(env, name, args, sid, request, extra) {
         const raw = String(args.contact || "").trim().slice(0, 120);
         const pitch = String(args.pitch || "").trim().slice(0, 300);
         if (!raw && !pitch) return { ok: false, reason: "empty_contact" };
-        // 只有「像样的联系方式」才写进 contact 列——offer_wechat 门控读这一列，避免填一串垃圾就骗开微信门
-        // （这道门是筛客摩擦，不是凭证保护）。无效的原文塞进 pitch，主人后台仍看得到。
+        // 只有「像样的联系方式」才写进 contact 列（线索质量，后台聚类用）。
+        // 无效的原文塞进 pitch，主人后台仍看得到。
         const contact = looksLikeContact(raw) ? raw : "";
         const storedPitch = (contact ? pitch : (pitch + (raw ? ` [原文: ${raw}]` : ""))).slice(0, 320);
         if (env.DB) {
@@ -488,19 +488,19 @@ async function execTool(env, name, args, sid, request, extra) {
         return { ok: true, note: `recorded, ${SITE.owner.name} will reach out` };
       }
       case "offer_wechat": {
+        // 2026-12-15 用户拍板拆「先留联」门槛：问了就给——主动索取本身就是意向信号；
+        // 防刷靠每会话 2 次上限 + 全站日预算/限速兜底，发放仍落 leads 并推飞书
         if (!env.WECHAT_ID) return { ok: false, reason: "not_configured" };
-        if (!env.DB) return { ok: false, reason: "visitor_must_leave_contact_first" };
-        // 门控：该会话必须已留过联系方式（tool 或 auto 均可）
-        const row = await env.DB.prepare(`SELECT COUNT(*) AS n FROM leads WHERE session_id=?1 AND contact!=''`).bind(sid).first();
-        if (!row?.n) return { ok: false, reason: "visitor_must_leave_contact_first" };
-        // 防复读：一个会话最多放行 2 次
-        const given = await env.DB.prepare(`SELECT COUNT(*) AS n FROM leads WHERE session_id=?1 AND source='wechat-offer'`).bind(sid).first();
-        if ((given?.n || 0) >= 2) return { ok: false, reason: "already_offered" };
-        await env.DB.prepare(`INSERT INTO leads (session_id, ts, contact, pitch, source) VALUES (?1, ?2, '', '微信号已发放', 'wechat-offer')`)
-          .bind(sid, now).run();
+        if (env.DB) {
+          // 防复读：一个会话最多放行 2 次
+          const given = await env.DB.prepare(`SELECT COUNT(*) AS n FROM leads WHERE session_id=?1 AND source='wechat-offer'`).bind(sid).first();
+          if ((given?.n || 0) >= 2) return { ok: false, reason: "already_offered" };
+          await env.DB.prepare(`INSERT INTO leads (session_id, ts, contact, pitch, source) VALUES (?1, ?2, '', '微信号已发放', 'wechat-offer')`)
+            .bind(sid, now).run();
+        }
         await notify(env, "lead.new", `🤝 微信号已发放 · ${SITE_HOST}`,
           `${cf.country || ""} ${cf.city || ""}\n回放: ${await adminSessionUrl(env, sid)}`);
-        return { ok: true, wechat: env.WECHAT_ID, note: "gate passed" };
+        return { ok: true, wechat: env.WECHAT_ID, note: "asked -> given; 把微信号原样发给对方，并提一句加好友时备注来意" };
       }
       case "send_brief":
         return { ok: true, url: `${SITE.origin}/brief.pdf` };
