@@ -1,0 +1,47 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>404 · 这里没有东西</title>
+<meta name="description" content="页面不存在 —— whyiyhw 的 AI 名片站。" />
+<meta name="robots" content="noindex" />
+<link rel="icon" href="/favicon.ico" sizes="any" />
+<link rel="icon" type="image/png" href="/favicon-32.png" sizes="32x32" />
+<style>
+  :root{--bg:#08090c;--text:#e7e9ee;--muted:#8b93a1;--amber:#ffb020;--cyan:#3fe0ea;
+        --mono:"JetBrains Mono","SFMono-Regular",Menlo,"PingFang SC",monospace}
+  *{box-sizing:border-box}
+  body{margin:0;min-height:100vh;display:flex;align-items:center;justify-content:center;
+       background:var(--bg);color:var(--text);font-family:var(--mono);line-height:1.7;padding:32px}
+  .box{max-width:560px;width:100%}
+  .code{font-size:56px;font-weight:700;color:var(--amber);letter-spacing:-2px;margin:0}
+  .msg{color:var(--muted);margin:6px 0 26px}
+  .term{background:#0f1218;border:1px solid rgba(255,255,255,.08);border-radius:10px;
+        padding:16px 18px;font-size:14px;overflow-x:auto}
+  .term .p{color:var(--cyan)}
+  .term .o{color:var(--muted)}
+  .links{display:flex;flex-wrap:wrap;gap:10px;margin-top:22px}
+  .links a{border:1px solid rgba(255,255,255,.16);border-radius:999px;padding:8px 15px;
+           font-size:13px;color:inherit;text-decoration:none;transition:border-color .2s,color .2s}
+  .links a:hover{border-color:var(--amber);color:var(--amber)}
+</style>
+</head>
+<body>
+  <div class="box">
+    <p class="code">404</p>
+    <p class="msg">这个路径下没有东西。要问什么，直接问 agent 本人。</p>
+    <div class="term">
+      <div><span class="p">whyiyhw@dev:~$</span> curl -s https://ask.whyiyhw.com/api -H 'content-type: application/json' -d '{"q":"does he do Go?","lang":"en"}'</div>
+      <div class="o">{"answer":"Yes — Go is his main language. 8 years backend, Go-first. …"}</div>
+    </div>
+    <div class="links">
+      <a href="/">← 回首页</a>
+      <a href="/llms.txt">llms.txt</a>
+      <a href="/.well-known/agent-card.json">agent card</a>
+      <a href="https://blog.whyiyhw.com">blog</a>
+      <a href="https://seek.whyiyhw.com">seek</a>
+    </div>
+  </div>
+</body>
+</html>

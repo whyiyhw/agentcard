@@ -214,6 +214,20 @@ function json(obj, status, headers) {
   });
 }
 
+// 站点级安全 / SEO 响应头。HSTS 只在 https 上生效（浏览器按 host 记），
+// 所以只要主页面带上，之后该 host 的所有请求都会自动升级。
+const SITE_HEADERS = {
+  "strict-transport-security": "max-age=31536000; includeSubDomains",
+  "x-content-type-options": "nosniff",
+  "referrer-policy": "strict-origin-when-cross-origin",
+};
+function withSiteHeaders(res, extra) {
+  const h = new Headers(res.headers);
+  for (const [k, v] of Object.entries(SITE_HEADERS)) h.set(k, v);
+  for (const [k, v] of Object.entries(extra || {})) h.set(k, v);
+  return new Response(res.body, { status: res.status, statusText: res.statusText, headers: h });
+}
+
 async function ipHash(ip) {
   const buf = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(SITE_HOST + ".ask|" + ip));
   return [...new Uint8Array(buf)].slice(0, 8).map((b) => b.toString(16).padStart(2, "0")).join("");
@@ -838,6 +852,17 @@ export default {
   async fetch(request, env, ctx) {
     const url = new URL(request.url);
 
+    // 强制 HTTPS：Cloudflare 的 Always Use HTTPS 是 zone 级开关（本仓库无权改），
+    // 所以放到 Worker 里兜底。cf-visitor 头比 url.protocol 更可靠（自定义域下 url 常被改写成 https）。
+    let scheme = url.protocol;
+    const vis = request.headers.get("cf-visitor");
+    if (vis) {
+      try { scheme = JSON.parse(vis).scheme || scheme; } catch {}
+    }
+    if (scheme === "http:") {
+      return new Response(null, { status: 301, headers: { location: "https://" + url.host + url.pathname + url.search } });
+    }
+
     // 后台（GET，token 保护；assets 里没有 /admin 文件，会落到 worker）
     if (url.pathname === "/admin" || url.pathname.startsWith("/admin/")) {
       return handleAdmin(env, url);
@@ -933,6 +958,12 @@ export default {
       const h = new Headers(res.headers);
       h.append("Link", `<${SITE.origin}/.well-known/agent-card.json>; rel="service-desc"; type="application/json"`);
       h.append("Link", `<${SITE.origin}/llms.txt>; rel="alternate"; type="text/plain"`);
+      // 首页响应同时分流（curl → ANSI 名片 / 浏览器 → HTML），必须声明 Vary，
+      // 否则任何共享缓存都可能把一种 UA 的响应发给另一种 UA
+      h.set("Vary", "User-Agent");
+      h.set("strict-transport-security", "max-age=31536000; includeSubDomains");
+      h.set("x-content-type-options", "nosniff");
+      h.set("referrer-policy", "strict-origin-when-cross-origin");
       return new Response(res.body, { status: res.status, statusText: res.statusText, headers: h });
     }
 
@@ -970,7 +1001,19 @@ export default {
 
     // 其余 GET → 前端静态文件
     if (request.method === "GET" || request.method === "HEAD") {
-      return env.ASSETS.fetch(request);
+      const res = await env.ASSETS.fetch(request);
+      // 404 原来返回空 body（content-length: 0），对人和爬虫都是死胡同；
+      // 有 404.html 就用它，状态码保持 404（不是「软 404」）。
+      if (res.status === 404) {
+        const page = await env.ASSETS.fetch(new Request(new URL("/404.html", url.origin), { method: "GET" }));
+        if (page.ok) {
+          const h = new Headers(page.headers);
+          h.set("content-type", "text/html; charset=utf-8");
+          h.set("x-robots-tag", "noindex");
+          return withSiteHeaders(new Response(page.body, { status: 404, headers: h }));
+        }
+      }
+      return withSiteHeaders(res);
     }
 
     // POST /api → AI proxy

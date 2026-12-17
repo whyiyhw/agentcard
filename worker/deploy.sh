@@ -10,7 +10,36 @@ npx wrangler deploy
 
 [ -n "$SKIP_SMOKE" ] && { echo "smoke skipped (SKIP_SMOKE set)"; exit 0; }
 
-# —— 部署后冒烟 ——
+# —— SEO / 安全面冒烟 ——
+# 这些是刚补的「机器消费面」：HTML 骨架、canonical、favicon、HSTS、https 强制。
+# 它们坏掉不会让人看见 —— 人打开页面一切正常，只有爬虫和浏览器慢慢不认你，
+# 所以必须在部署这一步当场核对，而不是等一周后去 Search Console 看才发现。
+origin="$(sed -n 's/.*origin: *"\([^"]*\)".*/\1/p' config.js | head -1)"
+echo "→ seo smoke: $origin"
+
+seo_fail=0
+chk() {
+  if ! eval "$2" >/dev/null 2>&1; then
+    echo "   ❌ $1"
+    seo_fail=1
+  else
+    echo "   ✓ $1"
+  fi
+}
+chk "首页 200"            "curl -s -o /dev/null -w '%{http_code}' '$origin/' | grep -q 200"
+chk "DOCTYPE + <html lang>" "curl -s '$origin/' | head -3 | grep -q '<!DOCTYPE html>'"
+chk "canonical"           "curl -s '$origin/' | grep -q 'rel=\"canonical\" href=\"$origin/\"'"
+chk "h1"                  "curl -s '$origin/' | grep -q '<h1'"
+chk "favicon.ico"         "curl -s -o /dev/null -w '%{http_code}' '$origin/favicon.ico' | grep -q 200"
+chk "HSTS 头"             "curl -s -D - -o /dev/null '$origin/' | grep -qi 'strict-transport-security'"
+http_origin=$(printf '%s' "$origin" | sed 's|^https://|http://|')
+chk "http→https 301"      "curl -s -o /dev/null -w '%{http_code}' '$http_origin/' | grep -q 301"
+chk "robots 有 Sitemap"   "curl -s '$origin/robots.txt' | grep -q 'Sitemap: $origin/sitemap.xml'"
+chk "404 有内容"          "curl -s '$origin/definitely-not-a-page' | grep -qi '<html'"
+
+[ "$seo_fail" -eq 0 ] || echo "   ⚠ SEO 冒烟有失败项（AI 冒烟继续，不影响）" >&2
+
+# —— AI 链路冒烟 ——
 # 真打一发 /api，没拿到 answer 就红着退出。为什么必须有：前端拿不到 answer 会静默回退本地脚本
 # 应答，页面看着一切正常——没有这一步，一个 AI 全挂的版本能悄悄上线并活很久。
 url="${SMOKE_URL:-$(sed -n 's/.*origin: *"\([^"]*\)".*/\1/p' config.js | head -1)/api}"
