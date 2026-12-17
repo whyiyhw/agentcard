@@ -24,7 +24,8 @@ if [ "$#" -ge 2 ]; then
   urls="$*"
 else
   # 从本地 sitemap 摘 URL：宁可少提交，也不猜一个可能 404 的地址
-  urls=$(sed -n 's/.*<loc>\(.*\)<\/loc>.*/\1/p' assets/sitemap.xml)
+  # 逐条摘（sitemap 可能被压成一行；sed 按行匹配会漏）
+  urls=$(grep -o '<loc>[^<]*<\/loc>' assets/sitemap.xml | sed 's/<loc>//;s/<\/loc>//')
 fi
 
 [ -n "${urls}" ] || { echo "indexnow: no urls" >&2; exit 0; }
