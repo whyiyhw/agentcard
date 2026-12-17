@@ -14,28 +14,34 @@ npx wrangler deploy
 # 这些是刚补的「机器消费面」：HTML 骨架、canonical、favicon、HSTS、https 强制。
 # 它们坏掉不会让人看见 —— 人打开页面一切正常，只有爬虫和浏览器慢慢不认你，
 # 所以必须在部署这一步当场核对，而不是等一周后去 Search Console 看才发现。
+#
+# 注意 UA：首页对 curl/wget/httpie 会分流成 ANSI 名片（这是设计），
+# 所以凡是要看 HTML 的检查都必须带浏览器 UA，否则永远红。
 origin="$(sed -n 's/.*origin: *"\([^"]*\)".*/\1/p' config.js | head -1)"
+http_origin="$(printf '%s' "$origin" | sed 's|^https://|http://|')"
+UA='Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0 Safari/537.36'
 echo "→ seo smoke: $origin"
 
 seo_fail=0
-chk() {
-  if ! eval "$2" >/dev/null 2>&1; then
+chk() { # chk <label> <claim>
+  if sh -c "$2" >/dev/null 2>&1; then
+    echo "   ✓ $1"
+  else
     echo "   ❌ $1"
     seo_fail=1
-  else
-    echo "   ✓ $1"
   fi
 }
-chk "首页 200"            "curl -s -o /dev/null -w '%{http_code}' '$origin/' | grep -q 200"
-chk "DOCTYPE + <html lang>" "curl -s '$origin/' | head -3 | grep -q '<!DOCTYPE html>'"
-chk "canonical"           "curl -s '$origin/' | grep -q 'rel=\"canonical\" href=\"$origin/\"'"
-chk "h1"                  "curl -s '$origin/' | grep -q '<h1'"
-chk "favicon.ico"         "curl -s -o /dev/null -w '%{http_code}' '$origin/favicon.ico' | grep -q 200"
-chk "HSTS 头"             "curl -s -D - -o /dev/null '$origin/' | grep -qi 'strict-transport-security'"
-http_origin=$(printf '%s' "$origin" | sed 's|^https://|http://|')
-chk "http→https 301"      "curl -s -o /dev/null -w '%{http_code}' '$http_origin/' | grep -q 301"
-chk "robots 有 Sitemap"   "curl -s '$origin/robots.txt' | grep -q 'Sitemap: $origin/sitemap.xml'"
-chk "404 有内容"          "curl -s '$origin/definitely-not-a-page' | grep -qi '<html'"
+
+chk "首页 200"        "curl -s -A '$UA' -o /dev/null -w '%{http_code}' '$origin/' | grep -q 200"
+chk "DOCTYPE"         "curl -s -A '$UA' '$origin/' | head -3 | grep -q '<!DOCTYPE html>'"
+chk "html lang"       "curl -s -A '$UA' '$origin/' | head -3 | grep -q '<html lang='"
+chk "canonical"       "curl -s -A '$UA' '$origin/' | grep -q 'rel=\"canonical\" href=\"$origin/\"'"
+chk "h1"              "curl -s -A '$UA' '$origin/' | grep -q '<h1'"
+chk "favicon.ico"     "curl -s -A '$UA' -o /dev/null -w '%{http_code}' '$origin/favicon.ico' | grep -q 200"
+chk "HSTS 头"         "curl -s -A '$UA' -D - -o /dev/null '$origin/' | grep -qi 'strict-transport-security'"
+chk "http→https 301"  "curl -s -A '$UA' -o /dev/null -w '%{http_code}' '$http_origin/' | grep -q 301"
+chk "robots Sitemap"  "curl -s -A '$UA' '$origin/robots.txt' | grep -q 'Sitemap: $origin/sitemap.xml'"
+chk "404 有内容"      "curl -s -A '$UA' '$origin/definitely-not-a-page' | grep -qi '<html'"
 
 [ "$seo_fail" -eq 0 ] || echo "   ⚠ SEO 冒烟有失败项（AI 冒烟继续，不影响）" >&2
 

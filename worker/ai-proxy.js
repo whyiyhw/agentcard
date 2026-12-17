@@ -859,7 +859,8 @@ export default {
     if (vis) {
       try { scheme = JSON.parse(vis).scheme || scheme; } catch {}
     }
-    if (scheme === "http:") {
+    // cf-visitor 给的 scheme 是 "http"（没有冒号），url.protocol 是 "http:" —— 两种都认
+    if (scheme === "http:" || scheme === "http") {
       return new Response(null, { status: 301, headers: { location: "https://" + url.host + url.pathname + url.search } });
     }
 
